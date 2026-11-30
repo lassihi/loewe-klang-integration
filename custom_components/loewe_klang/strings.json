@@ -35,6 +35,12 @@
       },
       "cast_firmware": {
         "name": "Chromecast firmware"
+      },
+      "playfi_session": {
+        "name": "Play-Fi session"
+      },
+      "line_input": {
+        "name": "Line input"
       }
     },
     "binary_sensor": {
@@ -53,6 +59,40 @@
         },
         "data_description": {
           "spotify_entity": "Leave empty to detect automatically. Requires the Spotify integration."
+        }
+      }
+    }
+  },
+  "services": {
+    "create_group": {
+      "name": "Create group",
+      "description": "Saves a Play-Fi speaker group or Spotify group in the speakers, with the targeted speaker as leader. The same groups appear in the Play-Fi app's settings.",
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "Name of the group."
+        },
+        "members": {
+          "name": "Members",
+          "description": "Other klang speakers to include."
+        },
+        "spotify": {
+          "name": "Spotify group",
+          "description": "Create a Spotify group, which shows up in Spotify as one speaker and plays on all members. Otherwise a Play-Fi speaker group is created."
+        }
+      }
+    },
+    "delete_group": {
+      "name": "Delete group",
+      "description": "Deletes a saved group the targeted speaker is in.",
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "Name of the group."
+        },
+        "spotify": {
+          "name": "Spotify group",
+          "description": "Delete a Spotify group instead of a speaker group."
         }
       }
     }

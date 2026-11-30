@@ -288,3 +288,142 @@ def test_source_name() -> None:
     assert playfi.source_name("none") is None
     assert playfi.source_name("") is None
     assert playfi.source_name(None) is None
+
+
+# Group commands, byte for byte as the app sent them (ids made up).
+DEV = "0a1b2c3d4e5f"
+
+
+def test_group_add_matches_app() -> None:
+    assert playfi.group_command(playfi.QUERY_GROUP_ADD, DEV, "test", leader=DEV) == (
+        "<api><query>8</query><deviceid>0a1b2c3d4e5f</deviceid><group><name>test</name>"
+        "<oldname>test</oldname><channel></channel><leader>0a1b2c3d4e5f</leader></group></api>"
+    )
+
+
+def test_group_delete_matches_app() -> None:
+    assert playfi.group_command(playfi.QUERY_GROUP_DELETE, DEV, "test2") == (
+        "<api><query>12</query><deviceid>0a1b2c3d4e5f</deviceid><group><name>test2</name>"
+        "<oldname>test2</oldname><channel></channel><leader></leader></group></api>"
+    )
+
+
+def test_service_group_matches_app() -> None:
+    assert playfi.service_group_command(
+        playfi.QUERY_SERVICE_GROUP_ADD, DEV, "hatest", DEV, [DEV]
+    ) == (
+        "<api><query>18</query><deviceid>0a1b2c3d4e5f</deviceid><servicegroup>"
+        "<name>hatest</name><oldname></oldname><servicetype>servicetype-spotify-connect"
+        "</servicetype><leaderid>0a1b2c3d4e5f</leaderid><deviceid-000>0a1b2c3d4e5f"
+        "</deviceid-000></servicegroup></api>"
+    )
+
+
+def test_service_group_lists_every_member() -> None:
+    doc = playfi.service_group_command(19, DEV, "g", DEV, [DEV, "111111111111"])
+    assert "<deviceid-001>111111111111</deviceid-001>" in doc
+
+
+def test_remote_link_commands() -> None:
+    assert playfi.remote_link_command(True, DEV, 20, 18) == (
+        "<api><query>32</query><remotelink><deviceid>0a1b2c3d4e5f</deviceid>"
+        "<volume>20</volume><volumeinternal>18</volumeinternal></remotelink></api>"
+    )
+    assert playfi.remote_link_command(False, DEV, 20, 18).startswith(
+        "<api><query>33</query><remoteunlink>"
+    )
+    # Never a volume of 0 when the level is unknown.
+    assert "<volume></volume><volumeinternal></volumeinternal>" in (
+        playfi.remote_link_command(True, DEV, None, None)
+    )
+
+
+def test_group_names_are_escaped() -> None:
+    doc = playfi.group_command(8, DEV, "a<b&c", leader=DEV)
+    assert "<name>a&lt;b&amp;c</name>" in doc
+
+
+def test_reply_status() -> None:
+    assert playfi.reply_status("<api><group_add_device>granted</group_add_device></api>") == "granted"
+    assert playfi.reply_status("<api><remotelink>denied-full</remotelink></api>") == "denied-full"
+    assert playfi.reply_status(None) is None
+    assert playfi.reply_status("<api>") is None
+
+
+def test_parse_announce_groups() -> None:
+    xml = ANNOUNCE_XML.replace(
+        "<spbalance>",
+        "<group><name>ha-test</name><channel>s</channel><leader>0A1B2C3D4E5F</leader></group>"
+        "<group><name>test</name><channel>s</channel><leader>0a1b2c3d4e5f</leader></group>"
+        "<servicegroup><name>Kitchen</name><servicetype>servicetype-spotify-connect"
+        "</servicetype><leaderid>0a1b2c3d4e5f</leaderid></servicegroup><spbalance>",
+    ).replace("<linked></linked>", "<linked>111111111111:222222222222:</linked>")
+    state = playfi.parse_announce(xml)
+    assert state.groups == (
+        playfi.PlayFiGroup("ha-test", DEV),
+        playfi.PlayFiGroup("test", DEV),
+    )
+    assert state.spotify_groups == (playfi.PlayFiGroup("Kitchen", DEV),)
+    assert state.linked == ("111111111111", "222222222222")
+    assert state.internal_volume == 17
+
+
+def test_parse_announce_without_groups() -> None:
+    state = playfi.parse_announce(ANNOUNCE_XML)
+    assert state.groups == () and state.spotify_groups == () and state.linked == ()
+
+
+PRESET_DOCS = [
+    # Shaped like a real klang mr3 reply (values made up). Slot 5 comes first
+    # in the store; the track fields are what played when it was saved, and the
+    # playlist name is in stationid. Titles arrive escaped more than once.
+    "<api><presetmanagement><index>0</index><count>2</count><preset-000><id>5</id>"
+    "<playlisttoken>spotify:playlist:abc</playlisttoken><artist>A &amp;amp;amp; B</artist>"
+    "<album>Some Album</album><trackname>Track &amp;apos;n Roll</trackname>"
+    "<service>spotify_media</service><stationid>Rock &amp;amp;apos;n Mix</stationid>"
+    "</preset-000><resultcode>0</resultcode><resultmessage>granted</resultmessage>"
+    "</presetmanagement></api>",
+    "<api><presetmanagement><index>1</index><count>2</count><preset-001><id>1</id>"
+    "<trackname>Jazz</trackname><service>spotify_media</service></preset-001>"
+    "</presetmanagement></api>",
+]
+
+
+def test_decode_frames_splits_back_to_back_replies() -> None:
+    raw = b"".join(playfi.encode(doc, KEY) for doc in PRESET_DOCS)
+    assert playfi.decode_frames(raw, KEY) == PRESET_DOCS
+    assert playfi.decode_frames(b"", KEY) == []
+
+
+def test_parse_presets_by_button_with_playlist_names() -> None:
+    presets = playfi.parse_presets(PRESET_DOCS)
+    assert presets == (
+        playfi.Preset(1, "Jazz", "spotify_media"),
+        playfi.Preset(5, "Rock 'n Mix", "spotify_media"),
+    )
+
+
+def test_parse_presets_empty_store() -> None:
+    denied = (
+        "<api><presetmanagement><resultcode>1</resultcode>"
+        "<resultmessage>denied</resultmessage></presetmanagement></api>"
+    )
+    assert playfi.parse_presets([denied]) == ()
+
+
+def test_read_commands() -> None:
+    assert playfi.query_command(playfi.QUERY_STATUS) == "<api><query>1</query></api>"
+    assert playfi.presets_command().startswith("<api><query>60</query><presetmanagement>")
+
+
+def test_parse_announce_autopower() -> None:
+    assert playfi.parse_announce(ANNOUNCE_XML).autopower == "none"
+
+
+def test_power_sleep_mode_from_capabilities() -> None:
+    # The mr3's real mask has no power sleep mode.
+    assert playfi.PlayFiState(capabilities=8814407516161).power_sleep_mode is None
+    assert playfi.PlayFiState(capabilities=1 << 37).power_sleep_mode is False
+    assert playfi.PlayFiState(capabilities=3 << 37).power_sleep_mode is True
+    assert playfi.PlayFiState().power_sleep_mode is None
+    assert playfi.parse_announce(ANNOUNCE_XML).capabilities == 1234567890123

@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any, Concatenate
 
+import voluptuous as vol
 from homeassistant.components import media_source
 from homeassistant.components.media_player import (
     BrowseMedia,
@@ -31,6 +32,7 @@ from homeassistant.core import (
     callback,
 )
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import config_validation as cv, entity_platform
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
@@ -41,7 +43,7 @@ from . import playfi
 from .const import CONF_SPOTIFY_ENTITY, DOMAIN, PLAYFI_IMAGE_PORT
 from .coordinator import LoeweConfigEntry, LoeweCoordinator
 from .playfi import PLAYFI_AIRPLAY, PLAYFI_SOURCE_NAMES, PLAYFI_SPOTIFY, PlayFiState
-from .playfi_client import PlayFiError, async_send_transport
+from .playfi_client import PlayFiError, async_send_command, async_send_transport
 from .upnp import PLAY_MEDIUM_NAMES, LoeweError, TrackInfo
 
 _LOGGER = logging.getLogger(__name__)
@@ -99,6 +101,13 @@ BASE_FEATURES = (
 )
 
 
+SERVICE_CREATE_GROUP = "create_group"
+SERVICE_DELETE_GROUP = "delete_group"
+ATTR_NAME = "name"
+ATTR_MEMBERS = "members"
+ATTR_SPOTIFY = "spotify"
+
+
 def _command[**P](
     func: Callable[Concatenate[LoeweMediaPlayer, P], Awaitable[None]],
 ) -> Callable[Concatenate[LoeweMediaPlayer, P], Awaitable[None]]:
@@ -124,6 +133,24 @@ async def async_setup_entry(
 ) -> None:
     """Set up the media player."""
     async_add_entities([LoeweMediaPlayer(entry)])
+    platform = entity_platform.async_get_current_platform()
+    platform.async_register_entity_service(
+        SERVICE_CREATE_GROUP,
+        {
+            vol.Required(ATTR_NAME): vol.All(cv.string, vol.Length(min=1, max=64)),
+            vol.Optional(ATTR_MEMBERS, default=[]): cv.entity_ids,
+            vol.Optional(ATTR_SPOTIFY, default=False): cv.boolean,
+        },
+        "async_create_group",
+    )
+    platform.async_register_entity_service(
+        SERVICE_DELETE_GROUP,
+        {
+            vol.Required(ATTR_NAME): cv.string,
+            vol.Optional(ATTR_SPOTIFY, default=False): cv.boolean,
+        },
+        "async_delete_group",
+    )
 
 
 class LoeweMediaPlayer(CoordinatorEntity[LoeweCoordinator], MediaPlayerEntity):
@@ -163,6 +190,21 @@ class LoeweMediaPlayer(CoordinatorEntity[LoeweCoordinator], MediaPlayerEntity):
         self.async_on_remove(
             self.hass.bus.async_listen(
                 EVENT_STATE_CHANGED, _spotify_changed, event_filter=_is_spotify_event
+            )
+        )
+
+        # group_members also depends on the other speakers' broadcasts.
+        @callback
+        def _is_other_speaker(event_data: EventStateChangedData) -> bool:
+            entity_id = event_data["entity_id"]
+            if entity_id == self.entity_id or not entity_id.startswith("media_player."):
+                return False
+            entry = er.async_get(self.hass).async_get(entity_id)
+            return entry is not None and entry.platform == DOMAIN
+
+        self.async_on_remove(
+            self.hass.bus.async_listen(
+                EVENT_STATE_CHANGED, _spotify_changed, event_filter=_is_other_speaker
             )
         )
 
@@ -291,6 +333,13 @@ class LoeweMediaPlayer(CoordinatorEntity[LoeweCoordinator], MediaPlayerEntity):
 
     @property
     def supported_features(self) -> MediaPlayerEntityFeature:
+        features = self._source_features
+        if self._rt.playfi_listener is not None:
+            features |= MediaPlayerEntityFeature.GROUPING
+        return features
+
+    @property
+    def _source_features(self) -> MediaPlayerEntityFeature:
         if (pf := self._playfi) is not None:
             # The speaker accepts play/pause/skip for its own sessions over
             # Play-Fi; expose what its transport controls advertise.
@@ -537,7 +586,198 @@ class LoeweMediaPlayer(CoordinatorEntity[LoeweCoordinator], MediaPlayerEntity):
             "airplay_session": data.airplay_active,
             "spotify_entity": spotify.entity_id if (spotify := self._spotify) else None,
             "playfi_source": data.playfi.source if data.playfi else None,
+            "playfi_groups": [g.name for g in pf.groups] if (pf := data.playfi) else [],
+            "spotify_groups": [g.name for g in pf.spotify_groups] if pf else [],
+            "auto_standby": pf.autopower == "on" if pf and pf.autopower else None,
+            # Read-only: presets are saved and played with the speaker's buttons.
+            "presets": [
+                {
+                    "button": p.button,
+                    "name": p.name,
+                    "source": playfi.source_name(p.service) or p.service,
+                }
+                for p in data.presets
+            ],
+            "power_sleep_mode": pf.power_sleep_mode if pf else None,
         }
+
+    # ---- grouping ------------------------------------------------------------
+    #
+    # Joining links other speakers to this one's own session (AirPlay, Spotify
+    # Connect, ...) over Play-Fi, as the app's speaker picker does. The saved
+    # speaker and Spotify groups from the app's settings are managed with the
+    # create_group and delete_group services.
+
+    @callback
+    def _speakers(self) -> dict[str, PlayFiState | None]:
+        """Play-Fi state of every loaded klang media player, by entity id."""
+        registry = er.async_get(self.hass)
+        speakers: dict[str, PlayFiState | None] = {}
+        for entry in self.hass.config_entries.async_loaded_entries(DOMAIN):
+            rt = getattr(entry, "runtime_data", None)
+            if rt is None or rt.coordinator.data is None:
+                continue
+            entity_id = registry.async_get_entity_id(
+                "media_player", DOMAIN, rt.device.udn
+            )
+            if entity_id:
+                speakers[entity_id] = rt.coordinator.data.playfi
+        return speakers
+
+    @callback
+    def _host(self, entity_id: str) -> str:
+        registry = er.async_get(self.hass)
+        if (reg := registry.async_get(entity_id)) and reg.config_entry_id:
+            entry = self.hass.config_entries.async_get_entry(reg.config_entry_id)
+            if entry is not None and (rt := getattr(entry, "runtime_data", None)):
+                return rt.speaker.host
+        raise HomeAssistantError(f"{entity_id} is not a loaded Loewe klang speaker")
+
+    @callback
+    def _device_id(self, entity_id: str) -> str:
+        """Play-Fi device id of a klang speaker, known once it has broadcast."""
+        speakers = self._speakers()
+        if entity_id not in speakers:
+            raise HomeAssistantError(f"{entity_id} is not a loaded Loewe klang speaker")
+        pf = speakers[entity_id]
+        if pf is None or not pf.device_id:
+            raise HomeAssistantError(
+                f"{entity_id} has not sent a Play-Fi broadcast yet; "
+                "check that UDP port 10102 reaches Home Assistant"
+            )
+        return pf.device_id.lower()
+
+    @callback
+    def _primary(self) -> tuple[str, PlayFiState] | None:
+        """The speaker whose session this one belongs to, if it is linked."""
+        speakers = self._speakers()
+        own = speakers.get(self.entity_id)
+        if own is None or not own.device_id:
+            return None
+        if own.linked:
+            return self.entity_id, own
+        device_id = own.device_id.lower()
+        for entity_id, pf in speakers.items():
+            if pf is not None and device_id in pf.linked:
+                return entity_id, pf
+        return None
+
+    @property
+    def group_members(self) -> list[str] | None:
+        if self._rt.playfi_listener is None:
+            return None
+        if (primary := self._primary()) is None:
+            return [self.entity_id]
+        primary_id, pf = primary
+        by_device = {
+            s.device_id.lower(): entity_id
+            for entity_id, s in self._speakers().items()
+            if s is not None and s.device_id
+        }
+        members = [by_device[d] for d in pf.linked if d in by_device]
+        return [primary_id, *(m for m in members if m != primary_id)]
+
+    def _link_command(self, pf: PlayFiState, link: bool, device_id: str) -> str:
+        internal = pf.internal_volume if pf.internal_volume is not None else pf.volume
+        return playfi.remote_link_command(link, device_id, pf.volume, internal)
+
+    @_command
+    async def async_join_players(self, group_members: list[str]) -> None:
+        own_id = self._device_id(self.entity_id)
+        pf = self._speakers()[self.entity_id]
+        assert pf is not None
+        targets = [self._device_id(e) for e in group_members if e != self.entity_id]
+        for device_id in targets:
+            if device_id != own_id and device_id not in pf.linked:
+                await async_send_command(
+                    self._rt.speaker.host, self._link_command(pf, True, device_id)
+                )
+
+    @_command
+    async def async_unjoin_player(self) -> None:
+        if (primary := self._primary()) is None:
+            return
+        primary_id, pf = primary
+        host = self._host(primary_id)
+        if primary_id == self.entity_id:
+            # The speaker that plays can't leave its own session; end the group.
+            unlink = list(pf.linked)
+        else:
+            unlink = [self._device_id(self.entity_id)]
+        for device_id in unlink:
+            await async_send_command(host, self._link_command(pf, False, device_id))
+
+    @_command
+    async def async_create_group(
+        self, name: str, members: list[str], spotify: bool
+    ) -> None:
+        """Save a group in the speakers, led by this one, as the app's settings do."""
+        entity_ids = [self.entity_id, *(m for m in members if m != self.entity_id)]
+        ids = {e: self._device_id(e) for e in entity_ids}
+        leader = ids[self.entity_id]
+        for entity_id, device_id in ids.items():
+            if spotify:
+                document = playfi.service_group_command(
+                    playfi.QUERY_SERVICE_GROUP_ADD, device_id, name, leader,
+                    list(ids.values()),
+                )
+            else:
+                # The app names the leader only to the leader; others get "0".
+                document = playfi.group_command(
+                    playfi.QUERY_GROUP_ADD,
+                    device_id,
+                    name,
+                    leader=leader if device_id == leader else "0",
+                )
+            await async_send_command(self._host(entity_id), document)
+
+    @_command
+    async def async_delete_group(self, name: str, spotify: bool) -> None:
+        """Delete a saved group this speaker is in."""
+        pf = self._speakers().get(self.entity_id)
+        groups = (pf.spotify_groups if spotify else pf.groups) if pf else ()
+        group = next((g for g in groups if g.name == name), None)
+        if group is None:
+            kind = "Spotify" if spotify else "speaker"
+            raise HomeAssistantError(
+                f"{self.entity_id} is not in a {kind} group {name!r}"
+            )
+        own_id = self._device_id(self.entity_id)
+        if not spotify:
+            # Each speaker keeps its own copy. The app deletes only the leader's
+            # and leaves the others behind, so delete it on every holder.
+            holders = {
+                entity_id: s.device_id.lower()
+                for entity_id, s in self._speakers().items()
+                if s is not None
+                and s.device_id
+                and any(g.name == group.name for g in s.groups)
+            }
+            holders.setdefault(self.entity_id, own_id)
+            for entity_id, device_id in holders.items():
+                await async_send_command(
+                    self._host(entity_id),
+                    playfi.group_command(
+                        playfi.QUERY_GROUP_DELETE, device_id, group.name
+                    ),
+                )
+            return
+        # A Spotify group is removed from each member, with the member list.
+        members = {
+            entity_id: s.device_id.lower()
+            for entity_id, s in self._speakers().items()
+            if s is not None and s.device_id and group in s.spotify_groups
+        }
+        members.setdefault(self.entity_id, own_id)
+        leader = group.leader or own_id
+        for entity_id, device_id in members.items():
+            await async_send_command(
+                self._host(entity_id),
+                playfi.service_group_command(
+                    playfi.QUERY_SERVICE_GROUP_REMOVE, device_id, group.name, leader,
+                    list(members.values()),
+                ),
+            )
 
     # ---- commands ------------------------------------------------------------
 

@@ -1,7 +1,8 @@
 /**
  * Lovelace cards for Loewe klang speakers, served by the integration.
  *
- *   custom:loewe-klang-player-card  cover art, transport, progress and volume
+ *   custom:loewe-klang-player-card  cover art, transport, progress, volume and
+ *                                   a speakers panel for grouping
  *   custom:loewe-klang-mini-card    compact now playing and volume
  *   custom:loewe-klang-status-card  source, connections and firmware
  *
@@ -25,6 +26,7 @@ const FEATURE = {
   PLAY: 16384,
   SHUFFLE: 32768,
   REPEAT: 262144,
+  GROUPING: 524288,
 };
 
 const NEXT_REPEAT = { off: "all", all: "one", one: "off" };
@@ -103,11 +105,11 @@ const currentPosition = (state) => {
   return duration ? Math.min(value, duration) : value;
 };
 
+const isSpeaker = (entry) =>
+  entry.platform === PLATFORM && entry.entity_id.startsWith("media_player.");
+
 const findSpeaker = (hass) =>
-  Object.values(hass.entities || {}).find(
-    (entry) =>
-      entry.platform === PLATFORM && entry.entity_id.startsWith("media_player.")
-  )?.entity_id;
+  Object.values(hass.entities || {}).find(isSpeaker)?.entity_id;
 
 // A readable backdrop for the artwork: its darkened average colour, with black
 // or white text picked by luminance so the text always contrasts.
@@ -162,6 +164,7 @@ class LoeweCard extends HTMLElement {
       name: "Name (optional)",
       show_volume: "Show volume",
       show_progress: "Show progress",
+      show_speakers: "Show speakers panel (grouping)",
     };
     return {
       schema: this._schema,
@@ -184,6 +187,8 @@ class LoeweCard extends HTMLElement {
     if (
       !previous ||
       previous.locale !== hass.locale ||
+      // Speakers added or removed (the speakers panel lists them).
+      previous.entities !== hass.entities ||
       this._watched().some((id) => previous.states[id] !== hass.states[id])
     ) {
       this._update();
@@ -311,12 +316,19 @@ class LoeweCard extends HTMLElement {
     );
   }
 
-  async _call(service, data = {}) {
+  _call(service, data = {}) {
+    return this._callService("media_player", service, data);
+  }
+
+  // Calls a service on the card's speaker (or data.entity_id); returns whether
+  // it succeeded. Failures show as a notification.
+  async _callService(domain, service, data = {}) {
     try {
-      await this._hass.callService("media_player", service, {
+      await this._hass.callService(domain, service, {
         entity_id: this._config.entity,
         ...data,
       });
+      return true;
     } catch (err) {
       this.dispatchEvent(
         new CustomEvent("hass-notification", {
@@ -325,6 +337,7 @@ class LoeweCard extends HTMLElement {
           detail: { message: err?.message || `${service} failed` },
         })
       );
+      return false;
     }
   }
 
@@ -392,11 +405,24 @@ class LoewePlayerCard extends LoeweCard {
       ...super._schema,
       { name: "show_volume", default: true, selector: { boolean: {} } },
       { name: "show_progress", default: true, selector: { boolean: {} } },
+      { name: "show_speakers", default: true, selector: { boolean: {} } },
     ];
   }
 
   getCardSize() {
     return 5;
+  }
+
+  // The other klang speakers, which the speakers panel lists.
+  _otherSpeakers() {
+    return Object.values(this._hass?.entities || {})
+      .filter((entry) => isSpeaker(entry) && entry.entity_id !== this._config.entity)
+      .map((entry) => entry.entity_id)
+      .sort();
+  }
+
+  _watched() {
+    return [this._config?.entity, ...this._otherSpeakers()];
   }
 
   getGridOptions() {
@@ -444,6 +470,37 @@ class LoewePlayerCard extends LoeweCard {
         font-size: 12px; font-variant-numeric: tabular-nums;
       }
       .progress input { accent-color: var(--art-foreground, var(--primary-color)); }
+      .speakers-toggle[aria-expanded="true"] { background: rgba(127, 127, 127, 0.28); }
+      .speakers {
+        padding: 4px 16px 16px; color: var(--primary-text-color);
+        border-top: 1px solid var(--divider-color);
+      }
+      .speakers h3 {
+        margin: 12px 0 4px; font-size: 13px; font-weight: 500;
+        color: var(--secondary-text-color); text-transform: uppercase;
+        letter-spacing: 0.05em;
+      }
+      .speakers .row {
+        display: flex; align-items: center; gap: 8px; min-height: 40px;
+      }
+      .speakers .row > span { flex: 1; min-width: 0; }
+      .speakers .row .kind { flex: none; font-size: 12px; color: var(--secondary-text-color); }
+      .speakers .row button { width: 36px; height: 36px; --mdc-icon-size: 20px; }
+      .speakers label.row { cursor: pointer; }
+      .speakers input[type="checkbox"] {
+        width: 18px; height: 18px; margin: 0; accent-color: var(--primary-color);
+      }
+      .speakers .empty { color: var(--secondary-text-color); font-size: 14px; padding: 4px 0; }
+      .speakers .new-group input[type="text"] {
+        width: 100%; box-sizing: border-box; height: 40px; padding: 0 12px;
+        border: 1px solid var(--divider-color); border-radius: 8px;
+        background: var(--card-background-color); color: inherit; font: inherit;
+      }
+      .speakers .new-group .save {
+        width: auto; height: 36px; margin-top: 8px; padding: 0 16px;
+        border-radius: 18px; background: var(--primary-color);
+        color: var(--text-primary-color, #fff); font: inherit; font-weight: 500;
+      }
       `,
       `
       <div class="media">
@@ -452,6 +509,10 @@ class LoewePlayerCard extends LoeweCard {
           <div class="head">
             <span class="name ellipsis"></span>
             <span class="source ellipsis"></span>
+            <button data-action="speakers" class="speakers-toggle"
+                    aria-label="Speakers" aria-expanded="false" hidden>
+              <ha-icon icon="mdi:speaker-multiple"></ha-icon>
+            </button>
             <button data-action="more-info" aria-label="More information">
               <ha-icon icon="mdi:dots-vertical"></ha-icon>
             </button>
@@ -483,8 +544,33 @@ class LoewePlayerCard extends LoeweCard {
         </div>
       </div>
       ${VOLUME_TEMPLATE}
+      <div class="speakers" hidden>
+        <h3>Play together</h3>
+        <div class="join-list"></div>
+        <h3>Saved groups</h3>
+        <div class="group-list"></div>
+        <h3>New group</h3>
+        <form class="new-group">
+          <input class="group-name" type="text" maxlength="64" required
+                 placeholder="Name" aria-label="New group name">
+          <div class="member-list"></div>
+          <label class="row">
+            <input type="checkbox" class="group-spotify">
+            <span>Spotify group (one speaker in Spotify)</span>
+          </label>
+          <button type="submit" class="save">Save group</button>
+        </form>
+      </div>
       `
     );
+    this._$(".join-list").addEventListener("change", (event) => {
+      const box = event.target;
+      if (box.dataset.entity) this._setJoined(box.dataset.entity, box.checked);
+    });
+    this._$(".new-group").addEventListener("submit", (event) => {
+      event.preventDefault();
+      this._createGroup();
+    });
     const art = this._$(".art");
     art.addEventListener("load", () => this._applyArtwork(art));
     art.addEventListener("error", () => this._clearArtwork());
@@ -500,6 +586,142 @@ class LoewePlayerCard extends LoeweCard {
       this._seeking = false;
       this._call("media_seek", { seek_position: Number(seek.value) });
     });
+  }
+
+  _action(control) {
+    switch (control.dataset.action) {
+      case "speakers": {
+        const panel = this._$(".speakers");
+        panel.hidden = !panel.hidden;
+        control.setAttribute("aria-expanded", String(!panel.hidden));
+        if (!panel.hidden) this._updateSpeakers();
+        break;
+      }
+      case "delete-group":
+        this._deleteGroup(control.dataset.name, control.dataset.spotify === "1");
+        break;
+      default:
+        super._action(control);
+    }
+  }
+
+  _speakerName(entityId) {
+    return this._hass.states[entityId]?.attributes.friendly_name || entityId;
+  }
+
+  _checkRow(entityId, checked, extra = {}) {
+    const row = document.createElement("label");
+    row.className = "row";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = checked;
+    box.dataset.entity = entityId;
+    Object.assign(box, extra);
+    const name = document.createElement("span");
+    name.className = "ellipsis";
+    name.textContent = this._speakerName(entityId);
+    row.append(box, name);
+    return row;
+  }
+
+  _empty(text) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = text;
+    return empty;
+  }
+
+  _updateSpeakers() {
+    const panel = this._$(".speakers");
+    if (panel.hidden) return;
+    const state = this._state;
+    const others = this._otherSpeakers();
+    const members = state.attributes.group_members || [];
+    const usable = state.state !== "unavailable";
+
+    const joinList = this._$(".join-list");
+    joinList.replaceChildren(
+      ...(others.length
+        ? others.map((id) =>
+            this._checkRow(id, members.includes(id), { disabled: !usable })
+          )
+        : [this._empty("No other klang speakers in Home Assistant.")])
+    );
+
+    const groups = [
+      ...(state.attributes.playfi_groups || []).map((name) => [name, false]),
+      ...(state.attributes.spotify_groups || []).map((name) => [name, true]),
+    ];
+    const groupList = this._$(".group-list");
+    groupList.replaceChildren(
+      ...(groups.length
+        ? groups.map(([name, spotify]) => {
+            const row = document.createElement("div");
+            row.className = "row";
+            const label = document.createElement("span");
+            label.className = "ellipsis";
+            label.textContent = name;
+            const kind = document.createElement("span");
+            kind.className = "kind";
+            kind.textContent = spotify ? "Spotify" : "Speakers";
+            const remove = document.createElement("button");
+            remove.dataset.action = "delete-group";
+            remove.dataset.name = name;
+            remove.dataset.spotify = spotify ? "1" : "0";
+            remove.setAttribute("aria-label", `Delete group ${name}`);
+            remove.disabled = !usable;
+            const icon = document.createElement("ha-icon");
+            icon.setAttribute("icon", "mdi:delete-outline");
+            remove.append(icon);
+            row.append(label, kind, remove);
+            return row;
+          })
+        : [this._empty("This speaker isn't in any saved group.")])
+    );
+
+    // Keep ticked members while the form is being filled in.
+    const memberList = this._$(".member-list");
+    const ticked = new Set(
+      [...memberList.querySelectorAll("input:checked")].map((b) => b.dataset.entity)
+    );
+    memberList.replaceChildren(
+      ...others.map((id) => this._checkRow(id, ticked.has(id)))
+    );
+  }
+
+  async _setJoined(entityId, joined) {
+    if (joined) {
+      await this._call("join", { group_members: [entityId] });
+    } else {
+      await this._call("unjoin", { entity_id: entityId });
+    }
+  }
+
+  async _createGroup() {
+    const nameInput = this._$(".group-name");
+    const name = nameInput.value.trim();
+    if (!name) return;
+    const members = [
+      ...this._$(".member-list").querySelectorAll("input:checked"),
+    ].map((box) => box.dataset.entity);
+    const ok = await this._callService(PLATFORM, "create_group", {
+      name,
+      members,
+      spotify: this._$(".group-spotify").checked,
+    });
+    if (ok) {
+      nameInput.value = "";
+      this._$(".group-spotify").checked = false;
+      this._$(".member-list")
+        .querySelectorAll("input")
+        .forEach((box) => (box.checked = false));
+    }
+  }
+
+  async _deleteGroup(name, spotify) {
+    const kind = spotify ? "Spotify group" : "speaker group";
+    if (!window.confirm(`Delete the ${kind} "${name}"?`)) return;
+    await this._callService(PLATFORM, "delete_group", { name, spotify });
   }
 
   _applyArtwork(art) {
@@ -570,6 +792,15 @@ class LoewePlayerCard extends LoeweCard {
 
     this._updateProgress();
     this._updateVolume(usable);
+
+    const toggle = this._$(".speakers-toggle");
+    toggle.hidden =
+      this._config.show_speakers === false || !this._supports(FEATURE.GROUPING);
+    if (toggle.hidden) {
+      this._$(".speakers").hidden = true;
+      toggle.setAttribute("aria-expanded", "false");
+    }
+    this._updateSpeakers();
   }
 
   _updateProgress() {

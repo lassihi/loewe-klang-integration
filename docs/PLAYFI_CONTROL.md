@@ -57,6 +57,28 @@ verified, and any other service the speaker announces, handled generically
 Tidal). For Spotify Connect, `<imageurl>` is the Spotify CDN cover. This is
 read-only and never interrupts playback.
 
+Other payload fields seen on a klang mr3:
+
+| Field | Meaning |
+| --- | --- |
+| `<group>` | One per saved speaker group: `name`, `channel` (`s`), `leader` |
+| `<servicegroup>` | One per Spotify group: `name`, `servicetype`, `leaderid` |
+| `<linked>` | Speakers linked to this one's session (only seen empty) |
+| `<paired>`, `<pairedname>` | The controller paired for playback, e.g. an iPhone |
+| `<extin>` | Speaker-hosted service, e.g. `Spotify`; the app picks a Spotify group's leader by it |
+| `<redist>` | Capability mask, see [PLAYFI_COMMANDS.md](PLAYFI_COMMANDS.md#capability-mask-and-power-sleep-mode) |
+| `<vi>`, `<pv>` | Internal and previous volume |
+| `<autopower>` | Auto standby, `on` when enabled |
+
+The broadcast is about 3.5 KB, so it arrives as IP fragments. A capture filter
+on `udp port 10102` keeps only the first fragment; filter on the speaker's
+address instead (`src host <ip> and not tcp`) and let tshark reassemble.
+
+The same announce also arrives over TCP. The app broadcasts its own announce
+to port 10102, and each speaker connects back to the phone on TCP port
+`10100` and sends its announce there as **hex text** of the ciphertext.
+Unhex it, then decrypt as above.
+
 Now and then the speaker sends a status frame without the `<metadata>` block,
 mostly around source changes. The integration keeps the last full state
 through such a frame unless they continue for several seconds.
@@ -64,7 +86,7 @@ through such a frame unless they continue for several seconds.
 ## Control — a short TCP exchange, no pairing
 
 Open a TCP connection to the speaker on port `10113`, send one encrypted
-document, read the `granted` reply, close. Two commands are implemented:
+document, read the `granted` reply, close. These commands are implemented:
 
 | Purpose | Document |
 | --- | --- |
@@ -75,6 +97,12 @@ Transport code `C` (from the app's enum): `0` shuffle-on, `1` shuffle-off,
 `2` repeat-on, `3` repeat-off, `4` previous, `5` next, `6` play, `7` pause.
 For volume, `V` is the target level or `255` to mute; `IV` is the current
 internal volume.
+
+Grouping uses `remotelink` (32) and `remoteunlink` (33) to add speakers to a
+speaker's own session, and the `group` (8, 12) and `servicegroup` (18, 19)
+commands to save speaker and Spotify groups. Their format and the announce
+fields that report them are in
+[PLAYFI_COMMANDS.md](PLAYFI_COMMANDS.md#groups-and-stereo-pairs).
 
 The app has many more request templates (groups, presets, power, DSP and so
 on). They are listed with their query IDs, untested, in
@@ -102,6 +130,35 @@ on). They are listed with their query IDs, untested, in
 - The mutual-TLS XML channel on port 10109 that an earlier draft targeted is a
   separate, legacy control path the app does not use; pairing on it interrupts
   the active source. It is intentionally avoided.
+
+## Capturing the app
+
+To see what the app sends for a feature, capture its traffic on a rooted
+Android phone and decrypt it with the static key. No hooking is needed:
+
+```bash
+adb shell su -c 'tcpdump -i wlan0 -s 0 -U -w /data/local/tmp/c.pcap host <speaker-ip> or udp port 10102'
+```
+
+Use the feature in the app, pull the file, and decrypt each TCP/10113 payload
+with `playfi.decode`. Commands are one document per connection, answered with
+`<api><ELEMENT>granted</ELEMENT></api>`. Speaker groups, Spotify groups and
+`remotelink` were captured this way. App 8.7.1.1491 on a OnePlus 6 was used.
+
+## Testing with a fake speaker
+
+A small script can pose as a second speaker. It broadcasts a copy of a real
+announce with its own `deviceid`, `ipaddress` and `name`, answers the app's
+discovery by connecting to the phone's port 10100 with the hex announce,
+answers TCP 10113 with `granted` and keeps its own group state. The Play-Fi
+app then lists it beside the real speaker (as a linkable speaker in the
+speaker picker, and in the group screens), and the real speaker accepts
+groups and links that name it. It can't stand in for a speaker's audio side
+(UDP 10114, TCP 10120), so a link to it never completes.
+
+On macOS the application firewall decides per program whether incoming
+traffic is allowed: Homebrew's `python3` received broadcasts and connections
+here, a uv-managed venv Python did not.
 
 ## Code
 

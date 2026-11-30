@@ -65,3 +65,12 @@ def test_cards_are_all_registered() -> None:
     source = CARDS_FILE.read_text(encoding="utf-8")
     for card in ("player", "mini", "status"):
         assert f'"loewe-klang-{card}-card"' in source
+
+
+def test_player_card_speakers_panel_uses_grouping_services() -> None:
+    """The speakers panel joins, unjoins and manages saved groups."""
+    source = CARDS_FILE.read_text(encoding="utf-8")
+    for call in ('"join"', '"unjoin"', '"create_group"', '"delete_group"'):
+        assert call in source
+    assert "show_speakers" in source
+    assert "GROUPING: 524288" in source

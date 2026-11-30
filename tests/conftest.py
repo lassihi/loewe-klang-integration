@@ -51,7 +51,9 @@ def skip_frontend_dependencies(hass):
 class FakeSpeaker:
     """Serves recorded responses from a real klang mr3 and records SOAP calls."""
 
-    def __init__(self, mock: AiohttpClientMocker) -> None:
+    def __init__(
+        self, mock: AiohttpClientMocker, host: str = HOST, udn: str = UDN
+    ) -> None:
         self.calls: list[tuple[str, str]] = []
         self.responses: dict[str, str] = {
             name: fixture(f"{name}.xml")
@@ -65,10 +67,13 @@ class FakeSpeaker:
                 "GetMute",
             )
         }
-        base = f"http://{HOST}:49152"
-        mock.get(f"{base}/description.xml", text=fixture("description.xml"))
+        base = f"http://{host}:49152"
         mock.get(
-            f"http://{HOST}:8008/setup/eureka_info",
+            f"{base}/description.xml",
+            text=fixture("description.xml").replace(UDN, udn),
+        )
+        mock.get(
+            f"http://{host}:8008/setup/eureka_info",
             json={
                 "ssdp_udn": CAST_UUID,
                 "mac_address": "60:B6:06:00:00:01",
@@ -79,7 +84,7 @@ class FakeSpeaker:
             },
         )
         self.airplay_flags = 0x404
-        mock.get(f"http://{HOST}:7000/info", side_effect=self._airplay_info)
+        mock.get(f"http://{host}:7000/info", side_effect=self._airplay_info)
         for path in ("AVTransport1", "RenderingControl1"):
             mock.post(f"{base}/upnp/control/{path}", side_effect=self._handle)
 
@@ -170,11 +175,13 @@ class FakePlayFiListener:
     """Stand-in for the UDP listener; lets tests push announce states."""
 
     instance: FakePlayFiListener | None = None
+    by_host: dict[str, FakePlayFiListener] = {}
 
     def __init__(self, host: str, on_state: Callable[[PlayFiState], None]) -> None:
         self.on_state = on_state
         self.closed = False
         FakePlayFiListener.instance = self
+        FakePlayFiListener.by_host[host] = self
 
     def close(self) -> None:
         self.closed = True
@@ -187,6 +194,7 @@ class FakePlayFiListener:
 def playfi_listener():
     """Patch the Play-Fi listener so setup never touches a real socket."""
     FakePlayFiListener.instance = None
+    FakePlayFiListener.by_host = {}
 
     async def _create(host, on_state, *, device_id=None):
         return FakePlayFiListener(host, on_state)
@@ -195,3 +203,33 @@ def playfi_listener():
         "custom_components.loewe_klang.async_create_listener", side_effect=_create
     ):
         yield FakePlayFiListener
+
+
+class FakePlayFiQueries:
+    """Answers the coordinator's Play-Fi reads (status, line input, presets)."""
+
+    def __init__(self) -> None:
+        self.replies: dict[str, list[str]] = {
+            "<query>1</query>": ["<api><status>available</status></api>"],
+            "<query>37</query>": ["<api><headfi>AUX</headfi></api>"],
+            "<query>60</query>": [
+                "<api><presetmanagement><resultcode>1</resultcode>"
+                "<resultmessage>denied</resultmessage></presetmanagement></api>"
+            ],
+        }
+        self.sent: list[tuple[str, str]] = []
+
+    async def __call__(self, host: str, document: str) -> list[str]:
+        self.sent.append((host, document))
+        for key, docs in self.replies.items():
+            if key in document:
+                return docs
+        raise AssertionError(f"unexpected query {document}")
+
+
+@pytest.fixture(autouse=True)
+def playfi_queries():
+    """Patch Play-Fi TCP reads so setup never opens a socket."""
+    fake = FakePlayFiQueries()
+    with patch("custom_components.loewe_klang.coordinator.async_query", fake):
+        yield fake

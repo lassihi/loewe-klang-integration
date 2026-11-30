@@ -1,8 +1,9 @@
 """Async socket I/O for the DTS Play-Fi local protocol.
 
 A :class:`PlayFiListener` binds the shared UDP broadcast port and reports the
-decoded now-playing state of one speaker; :func:`async_send_transport` and
-:func:`async_send_volume` push a single control command. The wire format lives
+decoded now-playing state of one speaker; :func:`async_send_transport`,
+:func:`async_send_volume` and :func:`async_send_command` push a single control
+command. The wire format lives
 in :mod:`.playfi`.
 """
 
@@ -159,6 +160,58 @@ async def async_send_transport(host: str, code: int) -> None:
 async def async_send_volume(host: str, device_id: str, volume: int, internal: int) -> None:
     """Send a remote-volumes command to the speaker."""
     await _async_send(host, playfi.volume_command(device_id, volume, internal))
+
+
+# The speaker keeps the connection open after replying; a reply is complete
+# once no more data arrives for this long.
+_REPLY_IDLE = 0.4
+
+
+async def async_query(host: str, document: str) -> list[str]:
+    """Send a read and return every reply document.
+
+    Some reads (the preset store) answer with several documents.
+    """
+    frame = playfi.encode(document, PLAYFI_BLOWFISH_KEY)
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, PLAYFI_CONTROL_PORT), _COMMAND_TIMEOUT
+        )
+    except (TimeoutError, OSError) as err:
+        raise PlayFiError(f"connect {host}:{PLAYFI_CONTROL_PORT}: {err}") from err
+    raw = b""
+    try:
+        writer.write(frame)
+        await writer.drain()
+        timeout = _COMMAND_TIMEOUT
+        while len(raw) < 65536:
+            try:
+                chunk = await asyncio.wait_for(reader.read(4096), timeout)
+            except TimeoutError:
+                break
+            if not chunk:
+                break
+            raw += chunk
+            timeout = _REPLY_IDLE
+    except OSError as err:
+        raise PlayFiError(f"{host}: {err}") from err
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except OSError:
+            pass
+    docs = playfi.decode_frames(raw, PLAYFI_BLOWFISH_KEY)
+    if not docs:
+        raise PlayFiError(f"{host} sent no reply")
+    return docs
+
+
+async def async_send_command(host: str, document: str) -> None:
+    """Send a command and raise :class:`PlayFiError` unless it is granted."""
+    status = playfi.reply_status(await _async_send(host, document))
+    if status != "granted":
+        raise PlayFiError(f"{host} answered {status or 'nothing'}")
 
 
 class PlayFiError(Exception):

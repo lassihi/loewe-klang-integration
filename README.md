@@ -58,6 +58,9 @@ master volume, with UPnP as fallback. See [AirPlay](#airplay) and
 | Firmware version sensors | Play-Fi firmware and (optional) Chromecast firmware, read from the speaker |
 | Firmware update available | Chromecast built-in update flag from the device's setup info |
 | Diagnostics download | Raw UPnP, Cast and Play-Fi state, for troubleshooting |
+| Grouping | Join other klang speakers to this one's session, and save Play-Fi speaker and Spotify groups. See [Groups](#groups) |
+| Presets | The speaker's preset buttons and what each one plays, as an attribute (read-only). See [Presets](#presets) |
+| Play-Fi session and line input sensors | Read from the speaker over Play-Fi every 30 s |
 
 Tested on a Loewe klang mr3 with Home Assistant 2026.2.3 and 2026.10.4.
 
@@ -99,12 +102,25 @@ exposes the following:
 - `airplay_session`: true while an AirPlay sender is connected, even when paused.
 - `playfi_source`: the source the speaker reports in its Play-Fi broadcast, such as `airplay_media`.
 - `spotify_entity`: the Spotify entity being mirrored during Spotify Connect playback.
+- `group_members`: the speakers playing together, the playing one first.
+- `playfi_groups` and `spotify_groups`: the saved groups the speaker is in.
+- `presets`: the speaker's presets, each with its `button`, `name` (the playlist
+  or station) and `source`.
+- `auto_standby`: whether the speaker's auto standby is on.
+- `power_sleep_mode`: whether the Play-Fi app's Power Sleep Timer (turn off
+  after non-use) is on, or `null` on speakers without it (the klang mr3 has
+  none).
 - `upnp_transport_state`, `cast_app_id` and `cast_connected`: these help with troubleshooting.
 
 It also creates firmware diagnostic entities:
 
 - `sensor.loewe_klang_mr3_play_fi_firmware`: the installed Play-Fi firmware revision.
 - `sensor.loewe_klang_mr3_chromecast_firmware`: the Chromecast build (disabled by default).
+- `sensor.loewe_klang_mr3_play_fi_session`: `available`, `paired` (holds a
+  session, also while Spotify Connect plays), `linked` (plays as part of
+  another speaker's session) or `updating`.
+- `sensor.loewe_klang_mr3_line_input`: the line/headphone input, e.g. `AUX`
+  (disabled by default).
 - `binary_sensor.loewe_klang_mr3_firmware_update_available`: on when the Chromecast
   built-in reports a firmware update. The Chromecast part updates itself over the
   air; the **Play-Fi firmware is still updated through the Play-Fi app or a USB
@@ -129,7 +145,7 @@ to add, and appear in the card picker.
 
 | Card | Shows |
 | --- | --- |
-| `custom:loewe-klang-player-card` | Cover art, transport controls, progress and volume |
+| `custom:loewe-klang-player-card` | Cover art, transport controls, progress, volume and a speakers panel for grouping |
 | `custom:loewe-klang-mini-card` | Compact now playing with play/pause, next and volume |
 | `custom:loewe-klang-status-card` | Source, Cast and AirPlay connections, and firmware |
 
@@ -139,7 +155,12 @@ entity: media_player.loewe_klang_mr3
 ```
 
 All three accept an optional `name`. The player and mini cards accept
-`show_volume: false`, and the player card accepts `show_progress: false`.
+`show_volume: false`, and the player card accepts `show_progress: false` and
+`show_speakers: false`.
+
+The player card's speakers button opens a panel for [groups](#groups): tick
+other klang speakers to play together (join and unjoin), see and delete the
+speaker's saved speaker and Spotify groups, and save a new group.
 Controls only appear when the current source supports them.
 
 ## AirPlay
@@ -165,7 +186,8 @@ Network requirements:
 - Home Assistant must receive **UDP broadcasts on port 10102** from the
   speaker. This works out of the box on Home Assistant OS and in containers
   with host networking. In a bridged Docker or VM network the broadcast does
-  not arrive.
+  not arrive. On macOS the application firewall decides per program, so the
+  Python that runs Home Assistant must be allowed incoming connections.
 - Home Assistant must reach the speaker on **TCP port 10113** for control.
 
 If the broadcast is unavailable, an AirPlay session still shows as state `on`
@@ -195,6 +217,74 @@ change can take up to about 30 seconds to show.
 
 Cast and UPnP sessions on the speaker take priority over both.
 
+## Groups
+
+The speaker can play together with other klang speakers in two ways.
+
+**Join and unjoin.** Home Assistant's `media_player.join` adds other klang
+speakers to what this speaker is playing itself (AirPlay, Spotify Connect and
+other Play-Fi services), the same way the Play-Fi app's speaker picker does.
+`media_player.unjoin` takes a speaker out again; on the speaker that plays, it
+ends the group.
+
+```yaml
+action: media_player.join
+target:
+  entity_id: media_player.loewe_klang_mr3
+data:
+  group_members:
+    - media_player.loewe_klang_mr5
+```
+
+**Saved groups.** `loewe_klang.create_group` and `loewe_klang.delete_group`
+manage the groups in the Play-Fi app's settings. The targeted speaker leads
+the group. With `spotify: true` it is a Spotify group, which shows up in
+Spotify as one speaker and plays on all members. Otherwise it is a speaker
+group, a saved selection of speakers for the Play-Fi app.
+
+```yaml
+action: loewe_klang.create_group
+target:
+  entity_id: media_player.loewe_klang_mr3
+data:
+  name: Downstairs
+  members:
+    - media_player.loewe_klang_mr5
+  spotify: true
+```
+
+The player card's speakers panel does all of this without any YAML (see
+[Dashboard cards](#dashboard-cards)).
+
+Both need the speakers' Play-Fi broadcasts, so the network requirements of
+[AirPlay](#airplay) apply. Saved groups were tested on a klang mr3. Join and
+unjoin send the same commands as the app; with a simulated second speaker
+the klang mr3 accepted them and started contacting it, but a full join needs
+a second real speaker to confirm. Reports are welcome.
+
+Deleting a speaker group removes it from every speaker that holds it. The
+Play-Fi app only removes it from the leader, so groups it deleted can linger
+on other speakers; `delete_group` cleans them up.
+
+## Presets
+
+The speaker's presets are read every 15 minutes and listed in the `presets`
+attribute, with the button each one is on:
+
+```yaml
+presets:
+  - button: 3
+    name: Daily Mix 1
+    source: Spotify Connect
+```
+
+Presets are saved and played with the speaker's own buttons: hold a button
+for 5 seconds while something plays to save it there. Home Assistant can't
+play or save them. The local command for playing a preset (query 66) was
+accepted but ignored by a klang mr3, with nothing playing, with AirPlay
+paused and with the preset already loaded, and the Play-Fi app never uses
+it.
+
 ## Limitations
 
 - **Other Play-Fi services.** Streams started from the Play-Fi app (Tidal,
@@ -203,9 +293,17 @@ Cast and UPnP sessions on the speaker take priority over both.
   subscriptions.
   If one shows nothing, download the diagnostics while it plays (the `playfi`
   block shows what the speaker reports) and open an issue.
-- **Grouping and zones** and **presets** are not supported yet. The speaker
-  has local Play-Fi commands for them, listed in
-  [docs/PLAYFI_COMMANDS.md](docs/PLAYFI_COMMANDS.md), but none has been tested.
+- **Presets** can't be played or saved from Home Assistant (see
+  [Presets](#presets)).
+- **Power modes** can't be set. The app's Power Sleep Timer uses a command
+  that put speakers to sleep in another user's tests, and the klang mr3
+  doesn't support it, so it is shown but not changeable.
+- **Stereo pairs** and **home theater** are not supported yet.
+  The speaker has local Play-Fi commands for them, listed in
+  [docs/PLAYFI_COMMANDS.md](docs/PLAYFI_COMMANDS.md).
+- **Joining** is meant for what the speaker plays itself. Whether it also
+  extends Cast or DLNA playback is unknown; for Cast, a Google Home speaker
+  group works.
 - **Input switching** and **EQ** are not supported. No local command for them
   has been found.
 - **UPnP volume** on this firmware is a per-session DLNA value that the speaker
